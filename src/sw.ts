@@ -171,6 +171,7 @@ interface IncomingPushData {
   url?: string;
   sentAt?: string;
   isTest?: boolean;
+  isBackgroundTest?: boolean;
 }
 
 self.addEventListener('push', (event: PushEvent) => {
@@ -198,17 +199,32 @@ self.addEventListener('push', (event: PushEvent) => {
       const body =
         typeof parsed.body === 'string' && parsed.body.trim()
           ? parsed.body.trim().slice(0, 240)
-          : 'Prayer time notification (Asia/Colombo)';
+          : 'Tap to open My Adhan and play Adhan (Asia/Colombo)';
 
       const eventKey =
         typeof parsed.eventKey === 'string' && parsed.eventKey
           ? parsed.eventKey
           : `adhan-push-${Date.now()}`;
 
+      const prayer = typeof parsed.prayer === 'string' ? parsed.prayer : null;
+      const prayerTimeHHMM =
+        typeof parsed.prayerTimeHHMM === 'string' ? parsed.prayerTimeHHMM : null;
+      const advanceMinutes =
+        typeof parsed.advanceMinutes === 'number' && Number.isFinite(parsed.advanceMinutes)
+          ? parsed.advanceMinutes
+          : 0;
+      const isTest = Boolean(parsed.isTest || parsed.isBackgroundTest || prayer === 'test');
+
+      const defaultUrl = `/?fromPush=1${prayer ? `&prayer=${encodeURIComponent(prayer)}` : ''}${
+        prayerTimeHHMM ? `&time=${encodeURIComponent(prayerTimeHHMM)}` : ''
+      }&offset=${advanceMinutes}${isTest ? '&isTest=1' : ''}&eventKey=${encodeURIComponent(
+        eventKey
+      )}`;
+
       const targetUrl =
         typeof parsed.url === 'string' && parsed.url.startsWith('/')
           ? parsed.url
-          : '/?fromPush=1';
+          : defaultUrl;
 
       // IMPORTANT FOR APPLE iOS 16.4+: Always display a visible notification on every push
       await self.registration.showNotification(title, {
@@ -216,24 +232,33 @@ self.addEventListener('push', (event: PushEvent) => {
         icon: '/pwa-192x192.png',
         badge: '/pwa-192x192.png',
         tag: eventKey,
+        requireInteraction: true,
         data: {
           url: targetUrl,
-          prayer: parsed.prayer ?? null,
-          prayerTimeHHMM: parsed.prayerTimeHHMM ?? null,
+          prayer,
+          prayerTimeHHMM,
+          advanceMinutes,
           eventKey,
           receivedAt: new Date().toISOString(),
-          isTest: Boolean(parsed.isTest),
+          isTest,
+          isBackgroundTest: Boolean(parsed.isBackgroundTest),
         },
       });
 
-      broadcastPushEvent({
+      const pushMsg = {
         type: 'PUSH_RECEIVED',
         title,
         body,
         eventKey,
-        prayer: parsed.prayer ?? null,
+        prayer,
+        prayerTimeHHMM,
+        advanceMinutes,
+        isTest,
+        isBackgroundTest: Boolean(parsed.isBackgroundTest),
         receivedAt: new Date().toISOString(),
-      });
+      };
+
+      broadcastPushEvent(pushMsg);
 
       try {
         const allClients = await self.clients.matchAll({
@@ -241,14 +266,7 @@ self.addEventListener('push', (event: PushEvent) => {
           includeUncontrolled: true,
         });
         for (const client of allClients) {
-          client.postMessage({
-            type: 'PUSH_RECEIVED',
-            title,
-            body,
-            eventKey,
-            prayer: parsed.prayer ?? null,
-            receivedAt: new Date().toISOString(),
-          });
+          client.postMessage(pushMsg);
         }
       } catch {
         // Ignore client postMessage failures
@@ -264,6 +282,9 @@ self.addEventListener('notificationclick', (event: NotificationEvent) => {
     url?: string;
     eventKey?: string;
     prayer?: string | null;
+    prayerTimeHHMM?: string | null;
+    advanceMinutes?: number;
+    isTest?: boolean;
   };
   const targetPath =
     typeof notifData.url === 'string' && notifData.url.startsWith('/')
@@ -272,12 +293,18 @@ self.addEventListener('notificationclick', (event: NotificationEvent) => {
 
   event.waitUntil(
     (async () => {
-      broadcastPushEvent({
+      const clickMsg = {
         type: 'NOTIFICATION_CLICKED',
         eventKey: notifData.eventKey ?? null,
+        prayer: notifData.prayer ?? null,
+        prayerTimeHHMM: notifData.prayerTimeHHMM ?? null,
+        advanceMinutes: typeof notifData.advanceMinutes === 'number' ? notifData.advanceMinutes : 0,
+        isTest: Boolean(notifData.isTest),
         url: targetPath,
         clickedAt: new Date().toISOString(),
-      });
+      };
+
+      broadcastPushEvent(clickMsg);
 
       // Notify backend that notification click handling succeeded
       try {
@@ -288,7 +315,7 @@ self.addEventListener('notificationclick', (event: NotificationEvent) => {
           supabaseAnonKey?: string | null;
         } | null;
         if (deviceMeta?.deviceId && deviceMeta?.deviceToken) {
-          const isSupabase = Boolean(deviceMeta.supabaseUrl && deviceMeta.supabaseAnonKey);
+          const isSupabase = Boolean(deviceMeta.supabaseUrl);
           const verifyUrl = isSupabase
             ? `${deviceMeta.supabaseUrl}/functions/v1/register-device`
             : '/api/push/verify-click';
@@ -324,11 +351,7 @@ self.addEventListener('notificationclick', (event: NotificationEvent) => {
       for (const client of windowClients) {
         if (client.url.startsWith(self.location.origin) && 'focus' in client) {
           await client.focus();
-          client.postMessage({
-            type: 'NOTIFICATION_CLICKED',
-            eventKey: notifData.eventKey ?? null,
-            url: targetPath,
-          });
+          client.postMessage(clickMsg);
           return;
         }
       }
@@ -361,7 +384,7 @@ self.addEventListener('pushsubscriptionchange', (event) => {
         } | null;
 
         if (!deviceMeta?.deviceId || !deviceMeta?.deviceToken) return;
-        const isSupabase = Boolean(deviceMeta.supabaseUrl && deviceMeta.supabaseAnonKey);
+        const isSupabase = Boolean(deviceMeta.supabaseUrl);
         const baseHeaders: Record<string, string> = {
           'Content-Type': 'application/json',
           'X-Device-Token': deviceMeta.deviceToken,

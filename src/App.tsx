@@ -37,6 +37,7 @@ import {
   type ScheduledReminderSummary,
 } from './lib/reminders';
 import {
+  PUSH_CHANNEL_NAME,
   appendPushClientEvent,
   disableBackgroundPushNotifications,
   enableBackgroundPushNotifications,
@@ -56,6 +57,7 @@ import {
 } from './shared/timetablePolicy';
 import {
   PRAYER_LABELS,
+  PRAYER_NAMES,
   type AdhanAudioTrack,
   type AdvanceMinutesOption,
   type LocationResolution,
@@ -306,33 +308,14 @@ export default function App() {
     void refreshBackendPushStatus();
   }, [refreshBackendPushStatus]);
 
-  // Verify push notification click opens and sync district/preferences when returning from a push tap
+  // Handle initial ?view=diagnostics route
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
     if (params.get('view') === 'diagnostics') {
       setActiveTab('diagnostics');
     }
-    if (params.get('fromPush') === '1') {
-      void verifyPushClickWithBackend(params.get('eventKey')).then(() => {
-        void refreshBackendPushStatus();
-      });
-    }
-
-    const onSwMsg = (evt: MessageEvent) => {
-      const data = evt.data as { type?: string; eventKey?: string } | undefined;
-      if (data?.type === 'NOTIFICATION_CLICKED') {
-        void verifyPushClickWithBackend(data.eventKey).then(() => {
-          void refreshBackendPushStatus();
-        });
-      }
-    };
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.addEventListener('message', onSwMsg);
-      return () => navigator.serviceWorker.removeEventListener('message', onSwMsg);
-    }
-    return undefined;
-  }, [refreshBackendPushStatus]);
+  }, []);
 
   // Inspect existing geolocation permission on mount while onboarding is open
   useEffect(() => {
@@ -743,6 +726,184 @@ export default function App() {
     },
     [playSelectedAdhan]
   );
+
+  // Deduplicate push notification activations across SW postMessage, BroadcastChannel, and ?fromPush=1 cold launch
+  const handledPushEventsRef = useRef<Set<string>>(new Set());
+
+  const activatePushAdhan = useCallback(
+    (meta: {
+      eventKey?: string | null;
+      prayer?: string | null;
+      prayerTimeHHMM?: string | null;
+      advanceMinutes?: number | null;
+      isTest?: boolean;
+      verifyClick?: boolean;
+    }) => {
+      const key = (meta.eventKey || '').trim();
+      if (key) {
+        if (handledPushEventsRef.current.has(key)) return;
+        handledPushEventsRef.current.add(key);
+        try {
+          const storageKey = 'my_adhan_handled_push_keys_v1';
+          const prevRaw = sessionStorage.getItem(storageKey);
+          const prevList: string[] = prevRaw ? (JSON.parse(prevRaw) as string[]) : [];
+          if (meta.verifyClick && prevList.includes(key)) {
+            return;
+          }
+          const nextList = [...prevList.filter((x) => x !== key), key].slice(-25);
+          sessionStorage.setItem(storageKey, JSON.stringify(nextList));
+        } catch {
+          // Ignore sessionStorage restrictions
+        }
+      }
+
+      if (meta.verifyClick) {
+        void verifyPushClickWithBackend(meta.eventKey ?? null).then(() => {
+          void refreshBackendPushStatus();
+        });
+      }
+
+      const rawPrayer = (meta.prayer || '').toLowerCase();
+      const isTest = Boolean(meta.isTest || rawPrayer === 'test');
+      const prayer: PrayerName = (PRAYER_NAMES as readonly string[]).includes(rawPrayer)
+        ? (rawPrayer as PrayerName)
+        : 'isha';
+
+      const validOffsets: readonly AdvanceMinutesOption[] = [0, 5, 10, 15, 30];
+      const rawOffset = Number(meta.advanceMinutes ?? 0);
+      const advanceMinutes: AdvanceMinutesOption = validOffsets.includes(
+        rawOffset as AdvanceMinutesOption
+      )
+        ? (rawOffset as AdvanceMinutesOption)
+        : 0;
+
+      const timeHHMM =
+        meta.prayerTimeHHMM && /^\d{2}:\d{2}$/.test(meta.prayerTimeHHMM)
+          ? meta.prayerTimeHHMM
+          : getColomboNowParts().formattedTime.slice(0, 5);
+
+      void handlePrayerTrigger(prayer, advanceMinutes, timeHHMM, isTest);
+    },
+    [handlePrayerTrigger, refreshBackendPushStatus]
+  );
+
+  // Trigger Full Adhan when launched from Lock Screen notification (?fromPush=1) or via SW messages
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('fromPush') === '1') {
+      const eventKey = params.get('eventKey') || `cold-${Date.now()}`;
+      const prayer = params.get('prayer');
+      const timeHHMM = params.get('time');
+      const offsetParam = Number(params.get('offset') ?? '0');
+      const isTest = params.get('isTest') === '1' || Boolean(params.get('testJobId'));
+
+      // Clean query string immediately so a manual page reload doesn't replay an old Adhan
+      try {
+        window.history.replaceState({}, '', window.location.pathname || '/');
+      } catch {
+        // Ignore history restrictions
+      }
+
+      activatePushAdhan({
+        eventKey,
+        prayer,
+        prayerTimeHHMM: timeHHMM,
+        advanceMinutes: Number.isFinite(offsetParam) ? offsetParam : 0,
+        isTest,
+        verifyClick: true,
+      });
+    }
+
+    const handleIncomingSwPayload = (data: Record<string, unknown> | null | undefined) => {
+      if (!data || typeof data.type !== 'string') return;
+      if (data.type === 'NOTIFICATION_CLICKED') {
+        activatePushAdhan({
+          eventKey: typeof data.eventKey === 'string' ? data.eventKey : null,
+          prayer: typeof data.prayer === 'string' ? data.prayer : null,
+          prayerTimeHHMM: typeof data.prayerTimeHHMM === 'string' ? data.prayerTimeHHMM : null,
+          advanceMinutes: typeof data.advanceMinutes === 'number' ? data.advanceMinutes : 0,
+          isTest: Boolean(data.isTest),
+          verifyClick: true,
+        });
+      } else if (data.type === 'PUSH_RECEIVED') {
+        const prayerStr = typeof data.prayer === 'string' ? data.prayer : null;
+        const isRealPrayer = Boolean(
+          prayerStr && (PRAYER_NAMES as readonly string[]).includes(prayerStr)
+        );
+        const isScheduledBgTest = Boolean(data.isBackgroundTest);
+        if (isRealPrayer || isScheduledBgTest) {
+          activatePushAdhan({
+            eventKey: typeof data.eventKey === 'string' ? data.eventKey : null,
+            prayer: prayerStr,
+            prayerTimeHHMM: typeof data.prayerTimeHHMM === 'string' ? data.prayerTimeHHMM : null,
+            advanceMinutes: typeof data.advanceMinutes === 'number' ? data.advanceMinutes : 0,
+            isTest: Boolean(data.isTest || isScheduledBgTest),
+            verifyClick: false,
+          });
+        }
+      }
+    };
+
+    const onSwMsg = (evt: MessageEvent) => {
+      handleIncomingSwPayload(evt.data as Record<string, unknown> | undefined);
+    };
+
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel(PUSH_CHANNEL_NAME);
+        bc.onmessage = (evt) => {
+          handleIncomingSwPayload(evt.data as Record<string, unknown> | undefined);
+        };
+      }
+    } catch {
+      bc = null;
+    }
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', onSwMsg);
+    }
+
+    return () => {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', onSwMsg);
+      }
+      bc?.close();
+    };
+  }, [activatePushAdhan]);
+
+  // If iOS cold-launch from Lock Screen blocked autoplay, start Full Adhan on the user's very next touch anywhere
+  useEffect(() => {
+    if (!activeAdhanAlert?.audioBlocked) return;
+
+    let resumed = false;
+    const resumeAudioOnTouch = () => {
+      if (resumed) return;
+      resumed = true;
+      void (async () => {
+        await unlockAudioForSession(selectedBuiltinTrack);
+        const title = activeAdhanAlert.isTest
+          ? `Adhan Push Test (${formatTime12h(activeAdhanAlert.prayerTimeHHMM)})`
+          : `${PRAYER_LABELS[activeAdhanAlert.prayer]} Prayer Time (${formatTime12h(
+              activeAdhanAlert.prayerTimeHHMM
+            )})`;
+        const ok = await playSelectedAdhan(title, () => {
+          setActiveAdhanAlert((prev) => (prev ? { ...prev, isPlaying: false } : null));
+        });
+        setActiveAdhanAlert((prev) =>
+          prev ? { ...prev, isPlaying: ok, audioBlocked: !ok } : null
+        );
+      })();
+    };
+
+    window.addEventListener('pointerdown', resumeAudioOnTouch, { passive: true, once: true });
+    window.addEventListener('keydown', resumeAudioOnTouch, { passive: true, once: true });
+    return () => {
+      window.removeEventListener('pointerdown', resumeAudioOnTouch);
+      window.removeEventListener('keydown', resumeAudioOnTouch);
+    };
+  }, [activeAdhanAlert, playSelectedAdhan, selectedBuiltinTrack]);
 
   // Keep iPhone / mobile screen awake while a live Sample Adhan test alarm is counting down
   useEffect(() => {
@@ -1244,11 +1405,11 @@ export default function App() {
                         : `${PRAYER_LABELS[activeAdhanAlert.prayer]} Prayer Time`}{' '}
                       · {formatTime12h(activeAdhanAlert.prayerTimeHHMM)}
                     </p>
-                    <p className="text-xs text-emerald-100/80">
+                    <p className="text-xs text-emerald-100/85">
                       {activeAdhanAlert.audioBlocked
-                        ? 'Tap Play to start Adhan audio in this browser session'
+                        ? 'Tap anywhere or tap Play Full Adhan to start audio'
                         : activeAdhanAlert.isPlaying
-                        ? 'Playing Adhan…'
+                        ? 'Playing Full Adhan…'
                         : 'Prayer reminder active'}
                     </p>
                   </div>
@@ -1271,7 +1432,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={async () => {
-                        await unlockAudioForSession();
+                        await unlockAudioForSession(selectedBuiltinTrack);
                         const ok = await playSelectedAdhan(
                           `${PRAYER_LABELS[activeAdhanAlert.prayer]} Prayer Time`,
                           () => setActiveAdhanAlert((prev) => (prev ? { ...prev, isPlaying: false } : null))
@@ -1280,10 +1441,12 @@ export default function App() {
                           prev ? { ...prev, isPlaying: ok, audioBlocked: !ok } : null
                         );
                       }}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-amber-300 px-3 py-1.5 text-xs font-semibold text-emerald-950 hover:bg-amber-200"
+                      className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-amber-300 px-3 py-1.5 text-xs font-semibold text-emerald-950 hover:bg-amber-200 ${
+                        activeAdhanAlert.audioBlocked ? 'animate-pulse ring-2 ring-white/80' : ''
+                      }`}
                     >
                       <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                      <span>Play Adhan</span>
+                      <span>Play Full Adhan</span>
                     </button>
                   )}
                   <button

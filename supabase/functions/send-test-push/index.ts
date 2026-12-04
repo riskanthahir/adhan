@@ -93,6 +93,7 @@ Deno.serve(async (req: Request) => {
     ? `Next prayer: ${nextPrayer.label} at ${nextPrayer.timeHHMM}`
     : 'ACJU timetable synced';
 
+  const testTimeHHMM = colombo.formattedTime.slice(0, 5);
   const result = await sendEncryptedPush({
     endpoint: sub.endpoint,
     p256dhKey: sub.p256dh_key,
@@ -102,12 +103,15 @@ Deno.serve(async (req: Request) => {
       title: 'My Adhan · Background Push Active',
       body: `${zoneInfo.districtName} (${zoneInfo.zoneName}) — ${nextLine}`,
       prayer: 'test',
-      prayerTimeHHMM: colombo.formattedTime.slice(0, 5),
+      prayerTimeHHMM: testTimeHHMM,
+      advanceMinutes: 0,
       dateISO: colombo.dateISO,
       zoneId: zoneInfo.zoneId,
       zoneName: zoneInfo.zoneName,
       eventKey: idempotencyKey,
-      url: `/?fromPush=1&prayer=test&eventKey=${encodeURIComponent(idempotencyKey)}`,
+      url: `/?fromPush=1&prayer=test&time=${encodeURIComponent(
+        testTimeHHMM
+      )}&isTest=1&eventKey=${encodeURIComponent(idempotencyKey)}`,
       sentAt: new Date().toISOString(),
       isTest: true,
     },

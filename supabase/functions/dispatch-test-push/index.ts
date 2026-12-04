@@ -106,6 +106,7 @@ Deno.serve(async (req: Request) => {
       const idempotencyKey = `test-job:${job.id}`;
 
       // Dispatch Web Push notification (omitting topic to prevent BadWebPushTopic on APNs)
+      const testTimeHHMM = colombo.formattedTime.slice(0, 5);
       const result = await sendEncryptedPush({
         endpoint: sub.endpoint,
         p256dhKey: sub.p256dh_key,
@@ -113,16 +114,22 @@ Deno.serve(async (req: Request) => {
         ttlSeconds: 300,
         payload: {
           title: 'My Adhan — Background Test',
-          body: 'This test notification was scheduled by My Adhan.',
+          body: 'Scheduled lock-screen push arrived. Tap to open My Adhan and play Adhan.',
           prayer: 'test',
-          prayerTimeHHMM: colombo.formattedTime.slice(0, 5),
+          prayerTimeHHMM: testTimeHHMM,
+          advanceMinutes: 0,
           dateISO: colombo.dateISO,
           zoneId: dev.zone_id,
           zoneName: zoneInfo.zoneName,
           jobId: job.id,
           eventKey: idempotencyKey,
-          url: `/?fromPush=1&testJobId=${encodeURIComponent(job.id)}`,
+          url: `/?fromPush=1&prayer=test&time=${encodeURIComponent(
+            testTimeHHMM
+          )}&isTest=1&testJobId=${encodeURIComponent(job.id)}&eventKey=${encodeURIComponent(
+            idempotencyKey
+          )}`,
           isBackgroundTest: true,
+          isTest: true,
           sentAt: nowIso,
         },
       });

@@ -266,8 +266,11 @@ export async function runSchedulerTick(now = new Date()): Promise<{
           const title =
             advanceMinutes > 0
               ? `${label} in ${advanceMinutes} min · ${formatted12}`
-              : `${label} Prayer Time · ${formatted12}`;
-          const body = `${district?.name ?? zone.name} (${zone.name}) · ACJU Sri Lanka`;
+              : `${label} Adhan Time · ${formatted12}`;
+          const body =
+            advanceMinutes > 0
+              ? `${district?.name ?? zone.name} (${zone.name}) · ACJU Sri Lanka`
+              : `Tap to play Full Adhan · ${district?.name ?? zone.name} (${zone.name})`;
 
           const result = await sendEncryptedWebPush({
             subscription: sub,
@@ -281,7 +284,9 @@ export async function runSchedulerTick(now = new Date()): Promise<{
               zoneId,
               zoneName: zone.name,
               eventKey,
-              url: `/?fromPush=1&prayer=${encodeURIComponent(prayer)}&eventKey=${encodeURIComponent(eventKey)}`,
+              url: `/?fromPush=1&prayer=${encodeURIComponent(prayer)}&time=${encodeURIComponent(
+                prayerTimeHHMM
+              )}&offset=${advanceMinutes}&eventKey=${encodeURIComponent(eventKey)}`,
               sentAt: new Date().toISOString(),
             },
             ttlSeconds: PUSH_TTL_SECONDS,
@@ -382,18 +387,24 @@ export async function runSchedulerTick(now = new Date()): Promise<{
           continue;
         }
 
+        const testTimeHHMM = colombo.formattedTime.slice(0, 5);
         const result = await sendEncryptedWebPush({
           subscription: sub,
           payload: {
             title: 'My Adhan — Background Test',
-            body: 'This test notification was scheduled by My Adhan.',
+            body: 'Scheduled lock-screen push arrived. Tap to open My Adhan and play Adhan.',
             prayer: 'test',
-            prayerTimeHHMM: colombo.formattedTime.slice(0, 5),
+            prayerTimeHHMM: testTimeHHMM,
+            advanceMinutes: 0,
             dateISO: colombo.dateISO,
             zoneId: sub.zoneId,
             jobId: job.id,
             eventKey: `test-job:${job.id}`,
-            url: `/?fromPush=1&testJobId=${encodeURIComponent(job.id)}`,
+            url: `/?fromPush=1&prayer=test&time=${encodeURIComponent(
+              testTimeHHMM
+            )}&isTest=1&testJobId=${encodeURIComponent(job.id)}&eventKey=${encodeURIComponent(
+              `test-job:${job.id}`
+            )}`,
             isBackgroundTest: true,
             isTest: true,
             sentAt: new Date().toISOString(),

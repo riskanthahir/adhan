@@ -1083,7 +1083,7 @@ export const AudioRemindersView: React.FC<AudioRemindersViewProps> = ({
                     <strong>System Notification Sound (When Locked):</strong> Background Web Push notifications play Apple&apos;s standard iOS notification chime when delivered while the app is closed or locked.
                   </p>
                   <p>
-                    <strong>In-App Adhan Audio (While App Is Open):</strong> Full 3-minute Adhan recordings and custom uploaded audio play inside My Adhan whenever the app is open on screen (Apple iOS prevents Web Push from playing custom audio files on a locked screen).
+                    <strong>Full Adhan on Notification Tap / App Open:</strong> Tapping the Lock Screen prayer notification opens My Adhan and starts your Full Adhan recording automatically. (Apple iOS prevents any Web/PWA app from playing custom 3-minute MP3 audio in the background while the screen stays locked and the app is closed.)
                   </p>
                 </div>
               </motion.div>

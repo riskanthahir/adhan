@@ -543,8 +543,9 @@ export async function ensureServiceWorkerReady(timeoutMs = 10_000): Promise<Serv
     throw new Error('Service Workers are not supported in this browser.');
   }
 
-  const swUrl = import.meta.env.DEV ? '/dev-sw.js?dev-sw' : '/sw.js';
-  const swOptions: RegistrationOptions = import.meta.env.DEV
+  const useDevSw = Boolean(import.meta.env.DEV && import.meta.hot);
+  const swUrl = useDevSw ? '/dev-sw.js?dev-sw' : '/sw.js';
+  const swOptions: RegistrationOptions = useDevSw
     ? { type: 'module', scope: '/' }
     : { scope: '/' };
 

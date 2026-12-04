@@ -155,15 +155,17 @@ Deno.serve(async (req: Request) => {
         const title =
           offsetMin > 0
             ? `${label} in ${offsetMin} min · ${formatted12}`
-            : `${label} Prayer Time · ${formatted12}`;
-        const bodyText = `${zoneInfo.districtName} (${zoneInfo.zoneName}) · ACJU Sri Lanka`;
+            : `${label} Adhan Time · ${formatted12}`;
+        const bodyText =
+          offsetMin > 0
+            ? `${zoneInfo.districtName} (${zoneInfo.zoneName}) · ACJU Sri Lanka`
+            : `Tap to play Full Adhan · ${zoneInfo.districtName} (${zoneInfo.zoneName})`;
 
         const res = await sendEncryptedPush({
           endpoint: sub.endpoint,
           p256dhKey: sub.p256dh_key,
           authKey: sub.auth_key,
           ttlSeconds: PUSH_TTL_SECONDS,
-          topic: `adhan-${prayer}`,
           payload: {
             title,
             body: bodyText,
@@ -174,7 +176,9 @@ Deno.serve(async (req: Request) => {
             zoneId: zoneInfo.zoneId,
             zoneName: zoneInfo.zoneName,
             eventKey: idempotencyKey,
-            url: `/?fromPush=1&prayer=${encodeURIComponent(prayer)}&eventKey=${encodeURIComponent(idempotencyKey)}`,
+            url: `/?fromPush=1&prayer=${encodeURIComponent(prayer)}&time=${encodeURIComponent(
+              prayerHHMM
+            )}&offset=${offsetMin}&eventKey=${encodeURIComponent(idempotencyKey)}`,
             sentAt: now.toISOString(),
           },
         });
