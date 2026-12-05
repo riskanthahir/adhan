@@ -531,23 +531,8 @@ export function createPushRouter(): express.Router {
     });
   });
 
-  router.get('/push/schedule-test-push', (req: Request, res: Response) => {
-    const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : undefined;
-    const deviceToken = extractDeviceToken(req);
-
-    if (!isValidDeviceId(deviceId) || !isValidDeviceToken(deviceToken)) {
-      res.status(400).json({ error: 'Invalid deviceId or deviceToken.' });
-      return;
-    }
-
-    const sub = getSubscriptionByDeviceId(deviceId);
-    if (!sub || !verifyDeviceOwnership(sub, deviceToken)) {
-      res.status(403).json({ error: 'Unauthorized device token.' });
-      return;
-    }
-
-    const job = getLatestTestPushJob(deviceId);
-    res.json({ ok: true, job });
+  router.get('/push/schedule-test-push', (_req: Request, res: Response) => {
+    res.status(405).json({ error: 'Method not allowed. Use GET /api/push/status for job status.' });
   });
 
   router.post('/push/schedule-test-push', (req: Request, res: Response) => {
@@ -568,7 +553,7 @@ export function createPushRouter(): express.Router {
 
     if (body.action === 'cancel') {
       const cancelledCount = cancelPendingTestPushJobs(deviceId);
-      res.json({ ok: true, cancelled: cancelledCount > 0 });
+      res.json({ ok: true, cancelled: cancelledCount > 0, cancelledCount });
       return;
     }
 
@@ -577,12 +562,29 @@ export function createPushRouter(): express.Router {
       return;
     }
 
-    let delayMinutes = 2;
-    if (typeof body.delayMinutes === 'number' && Number.isFinite(body.delayMinutes)) {
-      delayMinutes = Math.min(15, Math.max(1, Math.round(body.delayMinutes)));
+    let delaySeconds = 120;
+    if (typeof body.delaySeconds === 'number') {
+      if (
+        !Number.isFinite(body.delaySeconds) ||
+        !Number.isInteger(body.delaySeconds) ||
+        body.delaySeconds < 60 ||
+        body.delaySeconds > 900
+      ) {
+        res.status(400).json({ error: 'delaySeconds must be an integer between 60 and 900.' });
+        return;
+      }
+      delaySeconds = body.delaySeconds;
+    } else if (typeof body.delayMinutes === 'number') {
+      if (!Number.isFinite(body.delayMinutes) || body.delayMinutes < 1 || body.delayMinutes > 15) {
+        res.status(400).json({ error: 'delayMinutes must be between 1 and 15.' });
+        return;
+      }
+      delaySeconds = Math.round(body.delayMinutes * 60);
     }
-    const scheduledForEpochMs = Date.now() + delayMinutes * 60_000;
+
+    const scheduledForEpochMs = Date.now() + delaySeconds * 1000;
     const scheduledAt = new Date(scheduledForEpochMs).toISOString();
+    const expiresAt = new Date(scheduledForEpochMs + 5 * 60_000).toISOString();
 
     const job = createTestPushJob({
       deviceId,
@@ -596,8 +598,11 @@ export function createPushRouter(): express.Router {
         id: job.id,
         deviceId: job.deviceId,
         scheduledAt: job.scheduledAt,
+        expiresAt,
         status: job.status,
-        delayMinutes,
+        delaySeconds,
+        delayMinutes: Math.round(delaySeconds / 60),
+        eventKey: `test-job:${job.id}`,
         createdAt: job.createdAt,
       },
     });

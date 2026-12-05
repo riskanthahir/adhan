@@ -254,15 +254,77 @@ export interface BackendDeliveryAttempt {
   updatedAt: string;
 }
 
+export type BackgroundTestJobDisplayStatus =
+  | 'pending'
+  | 'processing'
+  | 'sent'
+  | 'failed'
+  | 'expired'
+  | 'cancelled';
+
 export interface BackgroundTestJobSummary {
   id: string;
-  deviceUuid: string;
+  deviceUuid?: string;
+  deviceId?: string;
   status: 'pending' | 'processing' | 'sent' | 'failed' | 'cancelled';
   scheduledAt: string;
+  expiresAt?: string | null;
   sentAt?: string | null;
   errorMessage?: string | null;
   attempts?: number;
+  delaySeconds?: number;
+  delayMinutes?: number;
+  eventKey?: string;
   createdAt: string;
+}
+
+export function resolveBackgroundTestJobDisplayStatus(
+  job: BackgroundTestJobSummary | null | undefined,
+  nowMs = Date.now()
+): BackgroundTestJobDisplayStatus | null {
+  if (!job) return null;
+
+  if (job.status === 'failed' && job.errorMessage && /\bexpired\b/i.test(job.errorMessage)) {
+    return 'expired';
+  }
+
+  if (job.status === 'pending' || job.status === 'processing') {
+    if (job.expiresAt) {
+      const expiresMs = new Date(job.expiresAt).getTime();
+      if (!Number.isNaN(expiresMs) && expiresMs <= nowMs) {
+        return 'expired';
+      }
+    } else if (job.status === 'pending') {
+      const scheduledMs = new Date(job.scheduledAt).getTime();
+      if (!Number.isNaN(scheduledMs) && scheduledMs + 5 * 60_000 <= nowMs) {
+        return 'expired';
+      }
+    }
+  }
+
+  return job.status;
+}
+
+export function formatColomboDateTime(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return '—';
+
+  try {
+    const formatted = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Colombo',
+      year: 'numeric',
+      month: 'short',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true,
+    }).format(parsed);
+    return `${formatted} (Asia/Colombo)`;
+  } catch {
+    return `${parsed.toISOString()} (Asia/Colombo)`;
+  }
 }
 
 export interface BackendSubscriptionSummary {
@@ -1307,22 +1369,38 @@ function formatScheduleTestNetworkError(err: unknown): string {
   return raw;
 }
 
-export async function scheduleBackgroundTestPush(params?: {
-  delayMinutes?: number;
-}): Promise<{
+export interface ScheduleBackgroundTestResult {
   ok: boolean;
   job?: BackgroundTestJobSummary | null;
   error?: string;
   httpStatus?: number | null;
-}> {
+}
+
+let inFlightScheduleTestPromise: Promise<ScheduleBackgroundTestResult> | null = null;
+
+async function runScheduleBackgroundTestPush(params?: {
+  delayMinutes?: number;
+  delaySeconds?: number;
+}): Promise<ScheduleBackgroundTestResult> {
   const { deviceId, deviceToken } = getOrCreateDeviceCredentials();
-  const delayMinutes = params?.delayMinutes ?? 2;
+  const delaySeconds =
+    typeof params?.delaySeconds === 'number' && Number.isFinite(params.delaySeconds)
+      ? Math.round(params.delaySeconds)
+      : Math.round((params?.delayMinutes ?? 2) * 60);
+
+  if (delaySeconds < 60 || delaySeconds > 900) {
+    return {
+      ok: false,
+      error: 'Delay must be between 1 minute and 15 minutes (60–900 seconds).',
+      httpStatus: 400,
+    };
+  }
 
   try {
     const res = await fetchWithTimeout(backendEndpoint('schedule-test-push'), {
       method: 'POST',
       headers: buildBackendHeaders(deviceToken),
-      body: JSON.stringify({ deviceId, deviceToken, delayMinutes }),
+      body: JSON.stringify({ deviceId, delaySeconds }),
     });
 
     const parsed = await parseJsonSafe<{
@@ -1346,7 +1424,7 @@ export async function scheduleBackgroundTestPush(params?: {
       level: ok ? 'info' : 'error',
       stage: 'schedule_test_push',
       message: ok
-        ? `Scheduled background push in ${delayMinutes} min (${parsed.data.job?.scheduledAt ?? 'queued'})`
+        ? `Queued server test job for ${formatColomboDateTime(parsed.data.job?.scheduledAt)}`
         : parsed.data.error || `Scheduling failed (HTTP ${res.status})`,
       httpStatus: res.status,
     });
@@ -1364,6 +1442,26 @@ export async function scheduleBackgroundTestPush(params?: {
   }
 }
 
+export function scheduleBackgroundTestPush(params?: {
+  delayMinutes?: number;
+  delaySeconds?: number;
+}): Promise<ScheduleBackgroundTestResult> {
+  if (inFlightScheduleTestPromise) {
+    appendPushClientEvent({
+      level: 'warn',
+      stage: 'schedule_test_deduped',
+      message: 'Ignored duplicate rapid Schedule Test Notification click.',
+    });
+    return inFlightScheduleTestPromise;
+  }
+
+  inFlightScheduleTestPromise = runScheduleBackgroundTestPush(params).finally(() => {
+    inFlightScheduleTestPromise = null;
+  });
+
+  return inFlightScheduleTestPromise;
+}
+
 export async function cancelBackgroundTestPush(): Promise<{
   ok: boolean;
   cancelledCount?: number;
@@ -1375,7 +1473,7 @@ export async function cancelBackgroundTestPush(): Promise<{
     const res = await fetchWithTimeout(backendEndpoint('schedule-test-push'), {
       method: 'POST',
       headers: buildBackendHeaders(deviceToken),
-      body: JSON.stringify({ action: 'cancel', deviceId, deviceToken }),
+      body: JSON.stringify({ action: 'cancel', deviceId }),
     });
 
     const parsed = await parseJsonSafe<{
@@ -1422,14 +1520,15 @@ export async function fetchBackgroundTestJobStatus(): Promise<{
   const { deviceId, deviceToken } = getOrCreateDeviceCredentials();
 
   try {
-    const endpoint = backendEndpoint('schedule-test-push', deviceId);
+    const endpoint = backendEndpoint('status', deviceId);
     const res = await fetchWithTimeout(endpoint, {
       headers: buildBackendHeaders(deviceToken, false),
     });
 
     const parsed = await parseJsonSafe<{
-      ok?: boolean;
-      job?: BackgroundTestJobSummary | null;
+      exists?: boolean;
+      subscription?: BackendSubscriptionSummary | null;
+      latestTestJob?: BackgroundTestJobSummary | null;
       error?: string;
     }>(res);
 
@@ -1437,10 +1536,20 @@ export async function fetchBackgroundTestJobStatus(): Promise<{
       return { ok: false, job: null, error: parsed.error };
     }
 
+    if (!res.ok) {
+      return {
+        ok: false,
+        job: null,
+        error: parsed.data.error || `HTTP ${res.status}`,
+      };
+    }
+
+    const latestJob =
+      parsed.data.subscription?.latestTestJob ?? parsed.data.latestTestJob ?? null;
+
     return {
-      ok: Boolean(res.ok && parsed.data.ok),
-      job: parsed.data.job ?? null,
-      error: res.ok ? undefined : parsed.data.error || `HTTP ${res.status}`,
+      ok: true,
+      job: latestJob,
     };
   } catch (err) {
     return { ok: false, job: null, error: formatScheduleTestNetworkError(err) };

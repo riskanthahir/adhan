@@ -356,4 +356,94 @@ describe('My Adhan Web Push Backend, VAPID Validation, Scheduler & ACJU Integrat
     const afterExpiredTick = await runSchedulerTick(new Date(ishaMs + 45_000));
     expect(afterExpiredTick.checkedSubscriptions).toBe(0);
   });
+
+  it('rejects GET on schedule-test-push (405), validates delay/auth/active subscription, and exposes latestTestJob via /api/push/status', async () => {
+    upsertPushSubscription({
+      deviceId: 'device_sched_test_01',
+      deviceToken: 'secret_sched_token_123456',
+      endpoint: 'https://web.push.apple.com/QBqSchedTestEndpoint001',
+      p256dhKey: 'BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM=',
+      authKey: 'tBHItJI5svbpez7KI4CCXg==',
+      districtId: 'colombo',
+      zoneId: 1,
+      timezone: 'Asia/Colombo',
+      perPrayerEnabled: { fajr: true, dhuhr: true, asr: true, maghrib: true, isha: true },
+      advanceMinutes: { fajr: 0, dhuhr: 0, asr: 0, maghrib: 0, isha: 0 },
+      userAgent: 'Vitest-iOS-PWA',
+    });
+
+    const srv = await startTestAppServer();
+    try {
+      const getRes = await fetch(`${srv.baseUrl}/api/push/schedule-test-push?deviceId=device_sched_test_01`);
+      expect(getRes.status).toBe(405);
+
+      const badTokenRes = await fetch(`${srv.baseUrl}/api/push/schedule-test-push`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-Token': 'wrong_token_999999999999',
+        },
+        body: JSON.stringify({ deviceId: 'device_sched_test_01', delaySeconds: 120 }),
+      });
+      expect(badTokenRes.status).toBe(403);
+
+      const badDelayRes = await fetch(`${srv.baseUrl}/api/push/schedule-test-push`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-Token': 'secret_sched_token_123456',
+        },
+        body: JSON.stringify({ deviceId: 'device_sched_test_01', delaySeconds: 30 }),
+      });
+      expect(badDelayRes.status).toBe(400);
+
+      const schedRes = await fetch(`${srv.baseUrl}/api/push/schedule-test-push`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-Token': 'secret_sched_token_123456',
+        },
+        body: JSON.stringify({ deviceId: 'device_sched_test_01', delaySeconds: 120 }),
+      });
+      expect(schedRes.status).toBe(200);
+      const schedJson = (await schedRes.json()) as {
+        ok: boolean;
+        job: { id: string; status: string; expiresAt: string; delaySeconds: number };
+      };
+      expect(schedJson.ok).toBe(true);
+      expect(schedJson.job.status).toBe('pending');
+      expect(schedJson.job.delaySeconds).toBe(120);
+      expect(schedJson.job.expiresAt).toBeTruthy();
+
+      const statusRes = await fetch(
+        `${srv.baseUrl}/api/push/status?deviceId=device_sched_test_01`,
+        {
+          headers: { 'X-Device-Token': 'secret_sched_token_123456' },
+        }
+      );
+      expect(statusRes.status).toBe(200);
+      const statusJson = (await statusRes.json()) as {
+        exists: boolean;
+        subscription: { latestTestJob: { id: string; status: string } | null };
+      };
+      expect(statusJson.exists).toBe(true);
+      expect(statusJson.subscription.latestTestJob?.id).toBe(schedJson.job.id);
+      expect(statusJson.subscription.latestTestJob?.status).toBe('pending');
+
+      const cancelRes = await fetch(`${srv.baseUrl}/api/push/schedule-test-push`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-Token': 'secret_sched_token_123456',
+        },
+        body: JSON.stringify({ action: 'cancel', deviceId: 'device_sched_test_01' }),
+      });
+      expect(cancelRes.status).toBe(200);
+      const cancelJson = (await cancelRes.json()) as { ok: boolean; cancelledCount: number };
+      expect(cancelJson.ok).toBe(true);
+      expect(cancelJson.cancelledCount).toBe(1);
+    } finally {
+      await srv.close();
+    }
+  });
 });

@@ -17,8 +17,10 @@ import {
   enableBackgroundPushNotifications,
   fetchBackgroundTestJobStatus,
   fetchPushDiagnosticsDetailed,
+  formatColomboDateTime,
   getPushClientEvents,
   inspectPushEnvironment,
+  resolveBackgroundTestJobDisplayStatus,
   scheduleBackgroundTestPush,
   urlBase64ToUint8Array,
 } from '../webPushClient.ts';
@@ -565,6 +567,14 @@ describe('webPushClient & PushDiagnosticsView reliability suite', () => {
     expect(audioHtml).toContain('Failed at stage:');
     expect(audioHtml).toContain('Backend Registration Request');
     expect(audioHtml).toContain('Open Push Diagnostics');
+    expect(audioHtml).toContain('Background Notification Test');
+    expect(audioHtml).toContain('Schedule Test Notification');
+    expect(audioHtml).toContain('1 minute');
+    expect(audioHtml).toContain('2 minutes (default)');
+    expect(audioHtml).toContain('5 minutes');
+    expect(audioHtml).toContain('10 minutes');
+    expect(audioHtml).toContain('15 minutes');
+    expect(audioHtml).toContain('Active push subscription required');
 
     const ebHtml = renderToStaticMarkup(
       React.createElement(ErrorBoundary, {
@@ -575,17 +585,27 @@ describe('webPushClient & PushDiagnosticsView reliability suite', () => {
     expect(ebHtml).toContain('Diagnostics Safe Child');
   });
 
-  it('schedules and cancels background test pushes cleanly via fetch mock', async () => {
+  it('schedules and cancels background test pushes cleanly via fetch mock, deduplicates rapid calls, and resolves all 6 display statuses', async () => {
+    installWindowPolyfill();
+    const scheduledIso = new Date(Date.now() + 120_000).toISOString();
+    const expiresIso = new Date(Date.now() + 420_000).toISOString();
+    const createdIso = new Date().toISOString();
+
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
       if (url.includes('schedule-test-push')) {
         if (init?.method === 'POST') {
-          const body = JSON.parse(String(init.body || '{}'));
+          const headers = (init.headers ?? {}) as Record<string, string>;
+          expect(headers['X-Device-Token']).toBeTruthy();
+          const body = JSON.parse(String(init.body || '{}')) as Record<string, unknown>;
+          expect(body.deviceToken).toBeUndefined();
+
           if (body.action === 'cancel') {
             return new Response(JSON.stringify({ ok: true, cancelledCount: 1 }), {
               status: 200,
               headers: { 'Content-Type': 'application/json' },
             });
           }
+          expect(body.delaySeconds).toBe(120);
           return new Response(
             JSON.stringify({
               ok: true,
@@ -593,37 +613,53 @@ describe('webPushClient & PushDiagnosticsView reliability suite', () => {
                 id: 'job-123',
                 deviceUuid: 'dev-uuid',
                 status: 'pending',
-                scheduledAt: new Date(Date.now() + 120_000).toISOString(),
-                createdAt: new Date().toISOString(),
+                scheduledAt: scheduledIso,
+                expiresAt: expiresIso,
+                createdAt: createdIso,
               },
             }),
             { status: 201, headers: { 'Content-Type': 'application/json' } }
           );
         }
-        // GET status
+        return new Response(JSON.stringify({ error: 'Method not allowed' }), { status: 405 });
+      }
+
+      if (url.includes('action=status') || url.includes('/api/push/status')) {
         return new Response(
           JSON.stringify({
-            ok: true,
-            job: {
-              id: 'job-123',
-              deviceUuid: 'dev-uuid',
-              status: 'pending',
-              scheduledAt: new Date(Date.now() + 120_000).toISOString(),
-              createdAt: new Date().toISOString(),
+            exists: true,
+            subscription: {
+              subscriptionId: 'sub-1',
+              deviceId: 'dev-1',
+              status: 'active',
+              latestTestJob: {
+                id: 'job-123',
+                status: 'pending',
+                scheduledAt: scheduledIso,
+                expiresAt: expiresIso,
+                createdAt: createdIso,
+              },
             },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
+
       return new Response(JSON.stringify({ ok: false }), { status: 404 });
     });
 
     vi.stubGlobal('fetch', fetchMock);
 
-    const schedRes = await scheduleBackgroundTestPush({ delayMinutes: 2 });
-    expect(schedRes.ok).toBe(true);
-    expect(schedRes.job?.id).toBe('job-123');
-    expect(schedRes.job?.status).toBe('pending');
+    // Concurrent calls should deduplicate into a single POST request
+    const [sched1, sched2] = await Promise.all([
+      scheduleBackgroundTestPush({ delayMinutes: 2 }),
+      scheduleBackgroundTestPush({ delayMinutes: 2 }),
+    ]);
+    expect(sched1).toBe(sched2);
+    expect(sched1.ok).toBe(true);
+    expect(sched1.job?.id).toBe('job-123');
+    expect(sched1.job?.status).toBe('pending');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
 
     const statusRes = await fetchBackgroundTestJobStatus();
     expect(statusRes.ok).toBe(true);
@@ -632,5 +668,64 @@ describe('webPushClient & PushDiagnosticsView reliability suite', () => {
     const cancelRes = await cancelBackgroundTestPush();
     expect(cancelRes.ok).toBe(true);
     expect(cancelRes.cancelledCount).toBe(1);
+
+    // Verify Colombo datetime formatting & 6 status mappings
+    const colomboFormatted = formatColomboDateTime('2026-12-05T14:30:00.000Z');
+    expect(colomboFormatted).toContain('(Asia/Colombo)');
+    expect(colomboFormatted).toContain('08:00:00');
+
+    expect(
+      resolveBackgroundTestJobDisplayStatus({
+        id: '1',
+        status: 'pending',
+        scheduledAt: scheduledIso,
+        expiresAt: expiresIso,
+        createdAt: createdIso,
+      })
+    ).toBe('pending');
+    expect(
+      resolveBackgroundTestJobDisplayStatus({
+        id: '2',
+        status: 'processing',
+        scheduledAt: scheduledIso,
+        expiresAt: expiresIso,
+        createdAt: createdIso,
+      })
+    ).toBe('processing');
+    expect(
+      resolveBackgroundTestJobDisplayStatus({
+        id: '3',
+        status: 'sent',
+        scheduledAt: scheduledIso,
+        sentAt: createdIso,
+        createdAt: createdIso,
+      })
+    ).toBe('sent');
+    expect(
+      resolveBackgroundTestJobDisplayStatus({
+        id: '4',
+        status: 'failed',
+        scheduledAt: scheduledIso,
+        errorMessage: 'APNs BadDeviceToken',
+        createdAt: createdIso,
+      })
+    ).toBe('failed');
+    expect(
+      resolveBackgroundTestJobDisplayStatus({
+        id: '5',
+        status: 'failed',
+        scheduledAt: scheduledIso,
+        errorMessage: 'Test job expired before dispatch',
+        createdAt: createdIso,
+      })
+    ).toBe('expired');
+    expect(
+      resolveBackgroundTestJobDisplayStatus({
+        id: '6',
+        status: 'cancelled',
+        scheduledAt: scheduledIso,
+        createdAt: createdIso,
+      })
+    ).toBe('cancelled');
   });
 });

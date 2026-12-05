@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
@@ -31,9 +31,12 @@ import {
   cancelBackgroundTestPush,
   fetchBackgroundTestJobStatus,
   fetchVapidPublicKeyStatus,
+  formatColomboDateTime,
   getBackendTransportMode,
+  resolveBackgroundTestJobDisplayStatus,
   scheduleBackgroundTestPush,
   type BackendSubscriptionSummary,
+  type BackgroundTestJobDisplayStatus,
   type BackgroundTestJobSummary,
 } from '../lib/webPushClient';
 import { LockScreenSyncCard } from './LockScreenSyncCard';
@@ -75,6 +78,56 @@ interface AudioRemindersViewProps {
 
 const ADVANCE_OPTIONS: AdvanceMinutesOption[] = [0, 5, 10, 15, 30];
 
+const TEST_DELAY_OPTIONS: ReadonlyArray<{ minutes: number; label: string }> = [
+  { minutes: 1, label: '1 minute' },
+  { minutes: 2, label: '2 minutes (default)' },
+  { minutes: 5, label: '5 minutes' },
+  { minutes: 10, label: '10 minutes' },
+  { minutes: 15, label: '15 minutes' },
+];
+
+const JOB_STATUS_META: Record<
+  BackgroundTestJobDisplayStatus,
+  { label: string; badgeClass: string; boxClass: string; textClass: string }
+> = {
+  pending: {
+    label: 'Pending',
+    badgeClass: 'bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300',
+    boxClass: 'border-amber-300/80 bg-amber-50/80 dark:border-amber-700/50 dark:bg-amber-950/30',
+    textClass: 'text-amber-950 dark:text-amber-100',
+  },
+  processing: {
+    label: 'Processing',
+    badgeClass: 'bg-sky-100 text-sky-900 dark:bg-sky-950/70 dark:text-sky-300',
+    boxClass: 'border-sky-300/80 bg-sky-50/80 dark:border-sky-700/50 dark:bg-sky-950/30',
+    textClass: 'text-sky-950 dark:text-sky-100',
+  },
+  sent: {
+    label: 'Sent',
+    badgeClass: 'bg-emerald-100 text-emerald-900 dark:bg-emerald-950/70 dark:text-emerald-300',
+    boxClass: 'border-emerald-300/80 bg-emerald-50/70 dark:border-emerald-800/60 dark:bg-emerald-950/30',
+    textClass: 'text-emerald-950 dark:text-emerald-100',
+  },
+  failed: {
+    label: 'Failed',
+    badgeClass: 'bg-rose-100 text-rose-900 dark:bg-rose-950/70 dark:text-rose-300',
+    boxClass: 'border-rose-300/80 bg-rose-50/80 dark:border-rose-800/60 dark:bg-rose-950/30',
+    textClass: 'text-rose-950 dark:text-rose-100',
+  },
+  expired: {
+    label: 'Expired',
+    badgeClass: 'bg-orange-100 text-orange-900 dark:bg-orange-950/70 dark:text-orange-300',
+    boxClass: 'border-orange-300/80 bg-orange-50/80 dark:border-orange-800/60 dark:bg-orange-950/30',
+    textClass: 'text-orange-950 dark:text-orange-100',
+  },
+  cancelled: {
+    label: 'Cancelled',
+    badgeClass: 'bg-stone-200 text-slate-800 dark:bg-slate-800 dark:text-slate-200',
+    boxClass: 'border-stone-300 bg-stone-50/90 dark:border-slate-700 dark:bg-slate-900/60',
+    textClass: 'text-slate-900 dark:text-slate-100',
+  },
+};
+
 function formatDuration(seconds: number): string {
   if (!seconds || seconds <= 0) return '—';
   const m = Math.floor(seconds / 60);
@@ -108,7 +161,7 @@ export const AudioRemindersView: React.FC<AudioRemindersViewProps> = ({
     instructions: string[];
   } | null>(null);
 
-  // Background Push Test (Closed App / Lock Screen) state
+  // Background Notification Test state
   const [testDelayMinutes, setTestDelayMinutes] = useState<number>(2);
   const [backgroundTestJob, setBackgroundTestJob] = useState<BackgroundTestJobSummary | null>(
     backendPushSubscription?.latestTestJob ?? null
@@ -120,6 +173,12 @@ export const AudioRemindersView: React.FC<AudioRemindersViewProps> = ({
     message: string;
   } | null>(null);
   const [countdownSeconds, setCountdownSeconds] = useState<number | null>(null);
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
+  const scheduleInFlightRef = useRef(false);
+  const cancelInFlightRef = useRef(false);
+
+  const hasActiveSubscription = backendPushSubscription?.status === 'active';
+  const displayTestJobStatus = resolveBackgroundTestJobDisplayStatus(backgroundTestJob, nowTickMs);
 
   useEffect(() => {
     if (backendPushSubscription?.latestTestJob !== undefined) {
@@ -127,19 +186,17 @@ export const AudioRemindersView: React.FC<AudioRemindersViewProps> = ({
     }
   }, [backendPushSubscription?.latestTestJob]);
 
-  // Poll job status if a job is currently pending or processing
+  // Poll job status while job is pending or processing
   useEffect(() => {
     let isMounted = true;
-    if (
-      !backgroundTestJob ||
-      (backgroundTestJob.status !== 'pending' && backgroundTestJob.status !== 'processing')
-    ) {
+    if (displayTestJobStatus !== 'pending' && displayTestJobStatus !== 'processing') {
       return;
     }
 
     const pollInterval = setInterval(async () => {
       const res = await fetchBackgroundTestJobStatus();
       if (!isMounted) return;
+      setNowTickMs(Date.now());
       if (res.ok && res.job) {
         setBackgroundTestJob(res.job);
       }
@@ -149,46 +206,57 @@ export const AudioRemindersView: React.FC<AudioRemindersViewProps> = ({
       isMounted = false;
       clearInterval(pollInterval);
     };
-  }, [backgroundTestJob?.status, backgroundTestJob?.id]);
+  }, [displayTestJobStatus, backgroundTestJob?.id]);
 
-  // Live countdown ticker for pending test job
+  // Live countdown ticker for pending/processing test job
   useEffect(() => {
-    if (!backgroundTestJob || backgroundTestJob.status !== 'pending') {
+    if (!backgroundTestJob || (displayTestJobStatus !== 'pending' && displayTestJobStatus !== 'processing')) {
       setCountdownSeconds(null);
       return;
     }
 
     const updateCountdown = () => {
+      const nowMs = Date.now();
+      setNowTickMs(nowMs);
       const targetMs = new Date(backgroundTestJob.scheduledAt).getTime();
-      const remainingSec = Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
+      const remainingSec = Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
       setCountdownSeconds(remainingSec);
     };
 
     updateCountdown();
     const timer = setInterval(updateCountdown, 1000);
     return () => clearInterval(timer);
-  }, [backgroundTestJob?.scheduledAt, backgroundTestJob?.status]);
+  }, [backgroundTestJob?.scheduledAt, backgroundTestJob?.expiresAt, displayTestJobStatus]);
 
   const handleScheduleBackgroundTest = async () => {
-    if (schedulingTest || cancellingTest) return;
+    if (scheduleInFlightRef.current || schedulingTest || cancellingTest || pushBusy) return;
+    if (!hasActiveSubscription) {
+      setTestJobFeedback({
+        tone: 'error',
+        message: 'An active push subscription is required. Tap "Enable Prayer Notifications" first.',
+      });
+      return;
+    }
+
+    scheduleInFlightRef.current = true;
     setSchedulingTest(true);
     setTestJobFeedback(null);
     try {
-      const res = await scheduleBackgroundTestPush({ delayMinutes: testDelayMinutes });
+      const res = await scheduleBackgroundTestPush({
+        delaySeconds: Math.round(testDelayMinutes * 60),
+      });
+      setNowTickMs(Date.now());
       if (res.ok && res.job) {
         setBackgroundTestJob(res.job);
-        const timeStr = new Date(res.job.scheduledAt).toLocaleTimeString([], {
-          hour: '2-digit',
-          minute: '2-digit',
-        });
+        const colomboTime = formatColomboDateTime(res.job.scheduledAt);
         setTestJobFeedback({
           tone: 'success',
-          message: `Scheduled! Push notification queued for ${timeStr} (in ${testDelayMinutes} min). You can now lock your screen or swipe close the app to test background delivery.`,
+          message: `Test notification queued on the server for ${colomboTime} (in ${testDelayMinutes} ${testDelayMinutes === 1 ? 'minute' : 'minutes'}). It has not been delivered yet — you can lock your screen or close the app while the server dispatches it. Actual banner display depends on browser/iOS notification permissions and device connectivity.`,
         });
       } else {
         setTestJobFeedback({
           tone: 'error',
-          message: res.error || 'Failed to schedule background test push.',
+          message: res.error || 'Failed to schedule background test notification.',
         });
       }
     } catch (err) {
@@ -197,28 +265,31 @@ export const AudioRemindersView: React.FC<AudioRemindersViewProps> = ({
         message: (err as Error).message,
       });
     } finally {
+      scheduleInFlightRef.current = false;
       setSchedulingTest(false);
     }
   };
 
   const handleCancelBackgroundTest = async () => {
-    if (cancellingTest) return;
+    if (cancelInFlightRef.current || cancellingTest || schedulingTest) return;
+    cancelInFlightRef.current = true;
     setCancellingTest(true);
     setTestJobFeedback(null);
     try {
       const res = await cancelBackgroundTestPush();
+      setNowTickMs(Date.now());
       if (res.ok) {
         if (backgroundTestJob) {
           setBackgroundTestJob({ ...backgroundTestJob, status: 'cancelled' });
         }
         setTestJobFeedback({
           tone: 'success',
-          message: 'Scheduled background test cancelled cleanly.',
+          message: 'Pending background test notification cancelled.',
         });
       } else {
         setTestJobFeedback({
           tone: 'error',
-          message: res.error || 'Could not cancel scheduled test job.',
+          message: res.error || 'Could not cancel scheduled test notification.',
         });
       }
     } catch (err) {
@@ -227,6 +298,7 @@ export const AudioRemindersView: React.FC<AudioRemindersViewProps> = ({
         message: (err as Error).message,
       });
     } finally {
+      cancelInFlightRef.current = false;
       setCancellingTest(false);
     }
   };
@@ -805,143 +877,199 @@ export const AudioRemindersView: React.FC<AudioRemindersViewProps> = ({
           </div>
         </div>
 
-        {/* Dedicated Background Push Test (Closed App / Lock Screen) Card */}
-        <div className="rounded-2xl border border-emerald-900/15 bg-gradient-to-br from-emerald-50/60 via-white to-stone-50/70 p-4 dark:border-emerald-700/30 dark:from-emerald-950/20 dark:via-slate-900 dark:to-slate-950/40">
+        {/* Background Notification Test Section (Server-Scheduled Web Push) */}
+        <section
+          aria-labelledby="background-notification-test-heading"
+          className="rounded-2xl border border-emerald-900/15 bg-gradient-to-br from-emerald-50/60 via-white to-stone-50/70 p-4 dark:border-emerald-700/30 dark:from-emerald-950/20 dark:via-slate-900 dark:to-slate-950/40"
+        >
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <CalendarClock className="h-4 w-4 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Background Push Test (Closed App / Lock Screen)
+                <h3
+                  id="background-notification-test-heading"
+                  className="text-sm font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  Background Notification Test
                 </h3>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Schedule a server-side push notification to wake your iPhone Lock Screen in 2, 5, or 10 minutes.
-                Once scheduled, swipe close My Adhan or press the power button to lock your screen.
+                Queue a server-scheduled background push notification to verify lock-screen delivery while the app is closed.
+                Actual banner display depends on browser or iOS notification permissions and device connectivity.
               </p>
             </div>
-            {backgroundTestJob?.status === 'pending' && (
-              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-amber-100 px-2.5 py-1 text-[11px] font-semibold text-amber-900 dark:bg-amber-950/70 dark:text-amber-300">
-                <span className="h-2 w-2 rounded-full bg-amber-500 animate-ping" />
-                Pending Dispatch
+            {displayTestJobStatus && (
+              <span
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${JOB_STATUS_META[displayTestJobStatus].badgeClass}`}
+              >
+                {displayTestJobStatus === 'pending' && (
+                  <span className="h-2 w-2 rounded-full bg-amber-500 animate-ping" aria-hidden="true" />
+                )}
+                {JOB_STATUS_META[displayTestJobStatus].label}
               </span>
             )}
           </div>
 
-          {/* Pending Job Status Banner with Countdown and Cancel */}
-          {backgroundTestJob &&
-          (backgroundTestJob.status === 'pending' || backgroundTestJob.status === 'processing') ? (
-            <div className="mt-3.5 space-y-3 rounded-xl border border-amber-300/80 bg-amber-50/80 p-3.5 text-xs dark:border-amber-700/50 dark:bg-amber-950/30">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-amber-950 dark:text-amber-100">
-                  {backgroundTestJob.status === 'processing'
-                    ? 'Dispatched to APNs / in flight…'
-                    : `Dispatches at ${new Date(backgroundTestJob.scheduledAt).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })} (Asia/Colombo)`}
-                </span>
-                {countdownSeconds !== null && countdownSeconds > 0 && (
-                  <span className="font-mono-tabular font-bold text-amber-900 dark:text-amber-300">
-                    in {formatDuration(countdownSeconds)}
-                  </span>
-                )}
-              </div>
-
-              <p className="text-[11px] leading-relaxed text-amber-900/90 dark:text-amber-200/90">
-                You can safely <strong>swipe close My Adhan</strong> or <strong>lock your iPhone</strong> now.
-                Supabase <code className="font-mono-tabular">pg_cron</code> will trigger the background push at the exact scheduled minute.
-              </p>
-
-              <div className="flex items-center justify-end gap-2 pt-1 border-t border-amber-200/60 dark:border-amber-800/40">
-                <button
-                  type="button"
-                  disabled={cancellingTest}
-                  onClick={() => void handleCancelBackgroundTest()}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 text-xs font-semibold text-rose-800 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-300 dark:hover:bg-rose-950/30"
-                >
-                  <RotateCcw className={`h-3 w-3 ${cancellingTest ? 'animate-spin' : ''}`} aria-hidden="true" />
-                  <span>{cancellingTest ? 'Cancelling…' : 'Cancel Scheduled Test'}</span>
-                </button>
-              </div>
-            </div>
-          ) : (
-            /* Scheduling Controls */
-            <div className="mt-3 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Select Dispatch Delay:
-                </span>
-                <div className="flex rounded-xl bg-stone-100 p-1 dark:bg-slate-800/80">
-                  {([2, 5, 10] as const).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setTestDelayMinutes(m)}
-                      className={`min-h-[32px] rounded-lg px-2.5 text-xs font-medium transition-colors ${
-                        testDelayMinutes === m
-                          ? 'bg-white font-semibold text-emerald-950 shadow-xs dark:bg-slate-900 dark:text-emerald-300'
-                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-                      }`}
-                    >
-                      {m} min {m === 2 ? '(Recommended)' : ''}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  disabled={
-                    schedulingTest ||
-                    !backendPushSubscription ||
-                    backendPushSubscription.status !== 'active'
-                  }
-                  onClick={() => void handleScheduleBackgroundTest()}
-                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-emerald-800 px-4 text-xs font-semibold text-white transition-colors hover:bg-emerald-900 disabled:opacity-45 dark:bg-emerald-700 dark:hover:bg-emerald-600"
-                >
-                  {schedulingTest ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                      <span>Scheduling with Backend…</span>
-                    </>
-                  ) : (
-                    <>
-                      <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Schedule {testDelayMinutes}-Minute Background Test</span>
-                    </>
-                  )}
-                </button>
-
-                {backgroundTestJob?.status === 'sent' && (
-                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    Last test sent{' '}
-                    {formatDuration(
-                      Math.max(
-                        0,
-                        Math.floor(
-                          (Date.now() -
-                            new Date(backgroundTestJob.sentAt || backgroundTestJob.scheduledAt).getTime()) /
-                            1000
-                        )
-                      )
-                    )}
-                    s ago
-                  </span>
-                )}
-                {backgroundTestJob?.status === 'failed' && (
-                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-rose-700 dark:text-rose-400">
-                    <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                    Last test failed: {backgroundTestJob.errorMessage || 'Unknown error'}
-                  </span>
-                )}
-              </div>
+          {/* Active Subscription Prerequisite Notice */}
+          {!hasActiveSubscription && (
+            <div
+              role="note"
+              className="mt-3 rounded-xl border border-amber-300/80 bg-amber-50/80 px-3 py-2 text-xs text-amber-950 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200"
+            >
+              {backendPushSubscription?.status
+                ? `Active push subscription required (current status: ${backendPushSubscription.status}). Tap "Enable Prayer Notifications" above first.`
+                : 'Active push subscription required before scheduling. Tap "Enable Prayer Notifications" above first.'}
             </div>
           )}
 
-          {/* Feedback Banner */}
+          {/* Latest Job Status Card (Pending / Processing / Sent / Failed / Expired / Cancelled) */}
+          {backgroundTestJob && displayTestJobStatus && (
+            <div
+              className={`mt-3.5 space-y-2.5 rounded-xl border p-3.5 text-xs ${JOB_STATUS_META[displayTestJobStatus].boxClass}`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className={`font-semibold ${JOB_STATUS_META[displayTestJobStatus].textClass}`}>
+                  Status: {JOB_STATUS_META[displayTestJobStatus].label}
+                </span>
+                {(displayTestJobStatus === 'pending' || displayTestJobStatus === 'processing') &&
+                  countdownSeconds !== null &&
+                  countdownSeconds > 0 && (
+                    <span className="font-mono-tabular font-bold text-amber-900 dark:text-amber-300">
+                      in {formatDuration(countdownSeconds)}
+                    </span>
+                  )}
+              </div>
+
+              <dl className="space-y-1 text-[11px] text-slate-700 dark:text-slate-300">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <dt className="text-slate-500 dark:text-slate-400">Scheduled Time</dt>
+                  <dd className="font-mono-tabular font-medium">
+                    {formatColomboDateTime(backgroundTestJob.scheduledAt)}
+                  </dd>
+                </div>
+                {backgroundTestJob.sentAt && displayTestJobStatus === 'sent' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <dt className="text-slate-500 dark:text-slate-400">Sent to Push Service</dt>
+                    <dd className="font-mono-tabular font-medium">
+                      {formatColomboDateTime(backgroundTestJob.sentAt)}
+                    </dd>
+                  </div>
+                )}
+                {backgroundTestJob.expiresAt && displayTestJobStatus === 'pending' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <dt className="text-slate-500 dark:text-slate-400">Expires If Undelivered</dt>
+                    <dd className="font-mono-tabular">
+                      {formatColomboDateTime(backgroundTestJob.expiresAt)}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+
+              {displayTestJobStatus === 'pending' && (
+                <p className="text-[11px] leading-relaxed text-amber-900/90 dark:text-amber-200/90">
+                  Queued on the server (not yet delivered). You can safely close the app or lock your screen while awaiting server dispatch.
+                </p>
+              )}
+              {displayTestJobStatus === 'processing' && (
+                <p className="text-[11px] leading-relaxed text-sky-900/90 dark:text-sky-200/90">
+                  The server scheduler claimed this job and is sending it to your browser push service now.
+                </p>
+              )}
+              {displayTestJobStatus === 'sent' && (
+                <p className="text-[11px] leading-relaxed text-emerald-900/90 dark:text-emerald-200/90">
+                  Handed off to the browser push service. Actual on-device display depends on browser/iOS notification permissions, Focus/DND settings, and network connectivity.
+                </p>
+              )}
+              {displayTestJobStatus === 'failed' && (
+                <p className="text-[11px] leading-relaxed text-rose-900 dark:text-rose-200 break-words">
+                  Delivery failed: {backgroundTestJob.errorMessage || 'Push service rejected the notification.'}
+                </p>
+              )}
+              {displayTestJobStatus === 'expired' && (
+                <p className="text-[11px] leading-relaxed text-orange-900 dark:text-orange-200 break-words">
+                  {backgroundTestJob.errorMessage || 'This scheduled test expired past its validity window before delivery.'}
+                </p>
+              )}
+              {displayTestJobStatus === 'cancelled' && (
+                <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                  This scheduled test was cancelled before dispatch. You can schedule a new test below.
+                </p>
+              )}
+
+              {displayTestJobStatus === 'pending' && (
+                <div className="flex items-center justify-end gap-2 pt-1.5 border-t border-amber-200/60 dark:border-amber-800/40">
+                  <button
+                    type="button"
+                    disabled={cancellingTest || schedulingTest}
+                    onClick={() => void handleCancelBackgroundTest()}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 text-xs font-semibold text-rose-800 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-300 dark:hover:bg-rose-950/30"
+                  >
+                    <RotateCcw className={`h-3 w-3 ${cancellingTest ? 'animate-spin' : ''}`} aria-hidden="true" />
+                    <span>{cancellingTest ? 'Cancelling…' : 'Cancel Scheduled Test'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Scheduling Controls */}
+          <div className="mt-3.5 space-y-3">
+            <div className="space-y-1.5">
+              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Select Delay:
+              </span>
+              <div
+                role="group"
+                aria-label="Background test notification delay"
+                className="flex flex-wrap gap-1.5 rounded-xl bg-stone-100 p-1.5 dark:bg-slate-800/80"
+              >
+                {TEST_DELAY_OPTIONS.map((option) => (
+                  <button
+                    key={option.minutes}
+                    type="button"
+                    disabled={schedulingTest || cancellingTest}
+                    aria-pressed={testDelayMinutes === option.minutes}
+                    onClick={() => setTestDelayMinutes(option.minutes)}
+                    className={`min-h-[34px] rounded-lg px-2.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                      testDelayMinutes === option.minutes
+                        ? 'bg-white font-semibold text-emerald-950 shadow-xs dark:bg-slate-900 dark:text-emerald-300'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={
+                  schedulingTest ||
+                  cancellingTest ||
+                  pushBusy ||
+                  !hasActiveSubscription
+                }
+                onClick={() => void handleScheduleBackgroundTest()}
+                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-emerald-800 px-4 text-xs font-semibold text-white transition-colors hover:bg-emerald-900 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-emerald-700 dark:hover:bg-emerald-600"
+              >
+                {schedulingTest ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    <span>Scheduling…</span>
+                  </>
+                ) : (
+                  <>
+                    <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Schedule Test Notification</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Action Feedback Banner */}
           {testJobFeedback && (
             <p
               role={testJobFeedback.tone === 'error' ? 'alert' : 'status'}
@@ -954,7 +1082,7 @@ export const AudioRemindersView: React.FC<AudioRemindersViewProps> = ({
               {testJobFeedback.message}
             </p>
           )}
-        </div>
+        </section>
 
         {!hasVerifiedToday && (
           <div className="rounded-2xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
