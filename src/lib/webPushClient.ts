@@ -1299,6 +1299,14 @@ export async function sendBackendTestPushNotification(): Promise<{
   }
 }
 
+function formatScheduleTestNetworkError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (IS_SUPABASE_BACKEND && /Network or CORS error/i.test(raw)) {
+    return 'Cannot reach the "schedule-test-push" Supabase Edge Function (CORS preflight failed — this happens if the function is not deployed yet). Run "supabase db push" and "supabase functions deploy schedule-test-push dispatch-test-push --no-verify-jwt".';
+  }
+  return raw;
+}
+
 export async function scheduleBackgroundTestPush(params?: {
   delayMinutes?: number;
 }): Promise<{
@@ -1350,7 +1358,7 @@ export async function scheduleBackgroundTestPush(params?: {
       httpStatus: res.status,
     };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = formatScheduleTestNetworkError(err);
     appendPushClientEvent({ level: 'error', stage: 'schedule_test_push', message: msg });
     return { ok: false, error: msg, httpStatus: null };
   }
@@ -1400,7 +1408,7 @@ export async function cancelBackgroundTestPush(): Promise<{
       error: ok ? undefined : parsed.data.error,
     };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = formatScheduleTestNetworkError(err);
     appendPushClientEvent({ level: 'error', stage: 'cancel_test_push', message: msg });
     return { ok: false, error: msg };
   }
@@ -1435,7 +1443,7 @@ export async function fetchBackgroundTestJobStatus(): Promise<{
       error: res.ok ? undefined : parsed.data.error || `HTTP ${res.status}`,
     };
   } catch (err) {
-    return { ok: false, job: null, error: err instanceof Error ? err.message : String(err) };
+    return { ok: false, job: null, error: formatScheduleTestNetworkError(err) };
   }
 }
 

@@ -37,13 +37,31 @@ Deno.serve(async (req: Request) => {
         return jsonResponse(req, { error: 'Unauthorized device token.' }, 403);
       }
 
-      const { data: jobRow } = await supabase
+      const { data: jobRow, error: jobErr } = await supabase
         .from('push_test_jobs')
         .select('id, status, scheduled_at, sent_at, error_message, created_at, attempts')
         .eq('device_uuid', dev.id)
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle();
+
+      if (jobErr) {
+        const isMissingTable =
+          jobErr.code === '42P01' ||
+          jobErr.code === 'PGRST205' ||
+          /push_test_jobs/i.test(jobErr.message);
+        if (isMissingTable) {
+          return jsonResponse(
+            req,
+            {
+              ok: false,
+              error: 'Background test database table (push_test_jobs) is missing. Run "supabase db push" to apply migration 20261128000001_background_test_push_jobs.sql.',
+            },
+            503
+          );
+        }
+        return jsonResponse(req, { ok: false, error: jobErr.message }, 500);
+      }
 
       return jsonResponse(req, {
         ok: true,
@@ -103,16 +121,21 @@ Deno.serve(async (req: Request) => {
 
     // Handle cancellation
     if (body.action === 'cancel') {
-      const { data: cancelledJobs } = await supabase
+      const { data: cancelledJobs, error: cancelErr } = await supabase
         .from('push_test_jobs')
         .update({ status: 'cancelled' })
         .eq('device_uuid', dev.id)
         .eq('status', 'pending')
         .select('id, scheduled_at, status');
 
+      if (cancelErr) {
+        return jsonResponse(req, { ok: false, error: cancelErr.message }, 500);
+      }
+
       return jsonResponse(req, {
         ok: true,
         cancelled: Boolean(cancelledJobs && cancelledJobs.length > 0),
+        cancelledCount: cancelledJobs?.length ?? 0,
         message: 'Pending background test push cancelled.',
       });
     }
@@ -191,10 +214,19 @@ Deno.serve(async (req: Request) => {
       .single();
 
     if (insertErr || !job) {
+      const msg = insertErr?.message ?? 'Failed to schedule background test job.';
+      const isMissingTable =
+        insertErr?.code === '42P01' ||
+        insertErr?.code === 'PGRST205' ||
+        /push_test_jobs/i.test(msg);
       return jsonResponse(
         req,
-        { error: insertErr?.message ?? 'Failed to schedule background test job.' },
-        500
+        {
+          error: isMissingTable
+            ? 'Background test database table (push_test_jobs) is missing. Run "supabase db push" to apply migration 20261128000001_background_test_push_jobs.sql.'
+            : msg,
+        },
+        isMissingTable ? 503 : 500
       );
     }
 

@@ -136,16 +136,28 @@ Deno.serve(async (req: Request) => {
 
       const latestRun = schedRows?.[0] ?? null;
 
+      const { error: testJobsCheckErr } = await supabase
+        .from('push_test_jobs')
+        .select('id', { count: 'exact', head: true });
+
+      const migrations = [
+        { version: '20261127000001_initial_adhan_push_schema.sql', appliedAt: colombo.dateISO },
+        { version: '20261127000002_pg_cron_scheduler.sql', appliedAt: colombo.dateISO },
+      ];
+      if (!testJobsCheckErr) {
+        migrations.push({
+          version: '20261128000001_background_test_push_jobs.sql',
+          appliedAt: colombo.dateISO,
+        });
+      }
+
       return jsonResponse(req, {
         ok: true,
         backendMode: 'supabase',
         colomboDate: colombo.dateISO,
         colomboTime: colombo.formattedTime,
         databasePath: 'Supabase PostgreSQL (pg_cron + pg_net)',
-        migrations: [
-          { version: '20261127000001_initial_adhan_push_schema.sql', appliedAt: colombo.dateISO },
-          { version: '20261127000002_pg_cron_scheduler.sql', appliedAt: colombo.dateISO },
-        ],
+        migrations,
         stats: {
           activeSubscriptions: activeCount ?? 0,
           totalSubscriptions: totalSubsCount ?? 0,
